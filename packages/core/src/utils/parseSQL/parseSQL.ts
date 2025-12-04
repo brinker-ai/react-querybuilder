@@ -1,5 +1,6 @@
 import type { Except } from 'type-fest';
 import type {
+  DefaultCombinatorName,
   DefaultOperatorName,
   DefaultRuleGroupArray,
   DefaultRuleGroupICArray,
@@ -7,11 +8,13 @@ import type {
   DefaultRuleGroupTypeAny,
   DefaultRuleGroupTypeIC,
   DefaultRuleType,
+  MatchMode,
 } from '../../types';
 import type { ParserCommonOptions } from '../../types/import';
 import { joinWith } from '../arrayUtils';
 import { isRuleGroup } from '../isRuleGroup';
 import { fieldIsValidUtil, getFieldsArray } from '../parserUtils';
+import { parseNumber } from '../parseNumber';
 import { prepareRuleGroup } from '../prepareQueryObjects';
 import { SQLParser } from './sqlParser';
 import type { MixedAndXorOrList, ParsedSQL, SQLExpression, SQLIdentifier } from './types';
@@ -382,12 +385,69 @@ function parseSQL(sql: string, options: ParseSQLOptions = {}): DefaultRuleGroupT
 
         break;
       }
+      case 'BitExpression': {
+        /* istanbul ignore else */
+        if (
+          expr.operator === '&&' &&
+          isSQLIdentifier(expr.left) &&
+          expr.right?.type === 'ArrayLiteral'
+        ) {
+          const f = getFieldName(expr.left);
+          // ArrayLiteral.value is an IDENTIFIER with value like "[12954]" or "[1,2,3]"
+          // The value property contains the Identifier object
+          const arrayIdentifier = expr.right.value;
+          const arrayString = isSQLIdentifier(arrayIdentifier)
+            ? arrayIdentifier.value
+            : typeof arrayIdentifier === 'string'
+              ? arrayIdentifier
+              : '';
+          // Extract values from the bracketed string: "[12954]" -> ["12954"]
+          // Remove brackets and split by comma
+          const valuesString = arrayString.replace(/^\[|\]$/g, '').trim();
+          if (valuesString) {
+            const valueArray = valuesString
+              .split(',')
+              .map((v: string) => v.trim())
+              .filter(Boolean)
+              .map((v: string) => {
+                // Try to parse as number, otherwise keep as string
+                const num = parseNumber(v, { parseNumbers: true, bigIntOnOverflow });
+                return isNaN(num) ? v : num;
+              });
+            if (valueArray.length > 0) {
+              // Create a nested rule group for match mode
+              // Array overlap (&&) means "some" elements match
+              const nestedRules = valueArray.map(val => ({
+                field: '', // Empty field means "the array element itself"
+                operator: '=' as DefaultOperatorName,
+                value: val,
+              }));
+
+              const operator: DefaultOperatorName = '='; // Match mode uses '=' operator
+              if (fieldIsValid(f, operator)) {
+                return {
+                  field: f,
+                  operator,
+                  value: {
+                    combinator: 'or' as DefaultCombinatorName, // "any of these values"
+                    rules: nestedRules,
+                  },
+                  match: { mode: 'some' as MatchMode }, // Array overlap = "some" match
+                };
+              }
+            }
+          }
+        }
+        break;
+      }
       // No default
     }
     return null;
   };
 
-  const prepare = options.generateIDs ? prepareRuleGroup : <T>(g: T) => g;
+  // Default to generating IDs since QueryBuilder requires them
+  const shouldGenerateIDs = options.generateIDs !== false;
+  const prepare = shouldGenerateIDs ? prepareRuleGroup : <T>(g: T) => g;
 
   const sqlParser = new SQLParser();
   const { where } = (sqlParser.parse(sqlString) as ParsedSQL).value;
