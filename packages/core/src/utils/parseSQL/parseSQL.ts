@@ -12,6 +12,7 @@ import type { ParserCommonOptions } from '../../types/import';
 import { joinWith } from '../arrayUtils';
 import { isRuleGroup } from '../isRuleGroup';
 import { fieldIsValidUtil, getFieldsArray } from '../parserUtils';
+import { parseNumber } from '../parseNumber';
 import { prepareRuleGroup } from '../prepareQueryObjects';
 import { SQLParser } from './sqlParser';
 import type { MixedAndXorOrList, ParsedSQL, SQLExpression, SQLIdentifier } from './types';
@@ -116,6 +117,100 @@ function parseSQL(sql: string, options: ParseSQLOptions = {}): DefaultRuleGroupT
       case 'NotExpression': {
         const val =
           expr.value.type === 'SimpleExprParentheses' ? expr.value.value.value[0] : expr.value;
+        
+        // Handle double negation: NOT (NOT (field && ARRAY[...]))
+        // This should cancel out and become a positive expression
+        if (val.type === 'NotExpression') {
+          const innerVal =
+            val.value.type === 'SimpleExprParentheses' ? val.value.value.value[0] : val.value;
+          // Check if inner expression is BitExpression with && and ArrayLiteral
+          if (
+            innerVal.type === 'BitExpression' &&
+            innerVal.operator === '&&' &&
+            isSQLIdentifier(innerVal.left) &&
+            innerVal.right?.type === 'ArrayLiteral'
+          ) {
+            // Double negation cancels out - process as positive
+            const f = getFieldName(innerVal.left);
+            const arrayIdentifier = innerVal.right.value;
+            const arrayString = isSQLIdentifier(arrayIdentifier)
+              ? arrayIdentifier.value
+              : typeof arrayIdentifier === 'string'
+                ? arrayIdentifier
+                : '';
+            const valuesString = arrayString.replace(/^\[|\]$/g, '').trim();
+            if (valuesString) {
+              const valueArray = valuesString
+                .split(',')
+                .map((v: string) => v.trim())
+                .filter(Boolean)
+                .map((v: string) => {
+                  const num = parseNumber(v, { parseNumbers: true, bigIntOnOverflow });
+                  return isNaN(num) ? v : num;
+                });
+              if (valueArray.length > 0) {
+                if (valueArray.length === 1) {
+                  const operator: DefaultOperatorName = '=';
+                  if (fieldIsValid(f, operator)) {
+                    return { field: f, operator, value: valueArray[0] };
+                  }
+                } else {
+                  const operator: DefaultOperatorName = 'in';
+                  if (fieldIsValid(f, operator)) {
+                    const value = options?.listsAsArrays ? valueArray : joinWith(valueArray, ', ');
+                    return { field: f, operator, value };
+                  }
+                }
+              }
+            }
+          }
+        }
+        
+        // Handle single negation: NOT (field && ARRAY[...])
+        // Check if the inner expression is BitExpression with && and ArrayLiteral
+        if (
+          val.type === 'BitExpression' &&
+          val.operator === '&&' &&
+          isSQLIdentifier(val.left) &&
+          val.right?.type === 'ArrayLiteral'
+        ) {
+          const f = getFieldName(val.left);
+          const arrayIdentifier = val.right.value;
+          const arrayString = isSQLIdentifier(arrayIdentifier)
+            ? arrayIdentifier.value
+            : typeof arrayIdentifier === 'string'
+              ? arrayIdentifier
+              : '';
+          const valuesString = arrayString.replace(/^\[|\]$/g, '').trim();
+          if (valuesString) {
+            const valueArray = valuesString
+              .split(',')
+              .map((v: string) => v.trim())
+              .filter(Boolean)
+              .map((v: string) => {
+                const num = parseNumber(v, { parseNumbers: true, bigIntOnOverflow });
+                return isNaN(num) ? v : num;
+              });
+            if (valueArray.length > 0) {
+              // For single values, use '!=' operator
+              // For multiple values, use 'notIn' operator
+              if (valueArray.length === 1) {
+                const operator: DefaultOperatorName = '!=';
+                if (fieldIsValid(f, operator)) {
+                  return { field: f, operator, value: valueArray[0] };
+                }
+              } else {
+                const operator: DefaultOperatorName = 'notIn';
+                if (fieldIsValid(f, operator)) {
+                  const value = options?.listsAsArrays ? valueArray : joinWith(valueArray, ', ');
+                  return { field: f, operator, value };
+                }
+              }
+            }
+          }
+        }
+        
+        // Default behavior for other NOT expressions
         const rule = processSQLExpression(val);
         /* instanbul ignore else */
         if (rule) {
@@ -382,12 +477,63 @@ function parseSQL(sql: string, options: ParseSQLOptions = {}): DefaultRuleGroupT
 
         break;
       }
+      case 'BitExpression': {
+        /* istanbul ignore else */
+        if (
+          expr.operator === '&&' &&
+          isSQLIdentifier(expr.left) &&
+          expr.right?.type === 'ArrayLiteral'
+        ) {
+          const f = getFieldName(expr.left);
+          // ArrayLiteral.value is an IDENTIFIER with value like "[12954]" or "[1,2,3]"
+          // The value property contains the Identifier object
+          const arrayIdentifier = expr.right.value;
+          const arrayString = isSQLIdentifier(arrayIdentifier)
+            ? arrayIdentifier.value
+            : typeof arrayIdentifier === 'string'
+              ? arrayIdentifier
+              : '';
+          // Extract values from the bracketed string: "[12954]" -> ["12954"]
+          // Remove brackets and split by comma
+          const valuesString = arrayString.replace(/^\[|\]$/g, '').trim();
+          if (valuesString) {
+            const valueArray = valuesString
+              .split(',')
+              .map((v: string) => v.trim())
+              .filter(Boolean)
+              .map((v: string) => {
+                // Try to parse as number, otherwise keep as string
+                const num = parseNumber(v, { parseNumbers: true, bigIntOnOverflow });
+                return isNaN(num) ? v : num;
+              });
+            if (valueArray.length > 0) {
+              // For single values, use '=' operator with the value directly
+              // For multiple values, use 'in' operator with array/string
+              if (valueArray.length === 1) {
+                const operator: DefaultOperatorName = '=';
+                if (fieldIsValid(f, operator)) {
+                  return { field: f, operator, value: valueArray[0] };
+                }
+              } else {
+                const operator: DefaultOperatorName = 'in';
+                if (fieldIsValid(f, operator)) {
+                  const value = options?.listsAsArrays ? valueArray : joinWith(valueArray, ', ');
+                  return { field: f, operator, value };
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
       // No default
     }
     return null;
   };
 
-  const prepare = options.generateIDs ? prepareRuleGroup : <T>(g: T) => g;
+  // Default to generating IDs since QueryBuilder requires them
+  const shouldGenerateIDs = options.generateIDs !== false;
+  const prepare = shouldGenerateIDs ? prepareRuleGroup : <T>(g: T) => g;
 
   const sqlParser = new SQLParser();
   const { where } = (sqlParser.parse(sqlString) as ParsedSQL).value;

@@ -18,6 +18,7 @@
 SELECT                                                            return 'SELECT'
 ALL                                                               return 'ALL'
 ANY                                                               return 'ANY'
+ARRAY                                                             return 'ARRAY'
 DISTINCT                                                          return 'DISTINCT'
 DISTINCTROW                                                       return 'DISTINCTROW'
 HIGH_PRIORITY                                                     return 'HIGH_PRIORITY'
@@ -100,6 +101,7 @@ UNION                                                             return 'UNION'
 "!"                                                               return '!'
 "||"                                                              return '||'
 "|"                                                               return '|'
+"&&"                                                              return '&&'
 "&"                                                               return '&'
 "+"                                                               return '+'
 "-"                                                               return '-'
@@ -147,6 +149,7 @@ UNION                                                             return 'UNION'
 %left AND
 %left '|'
 %left '^'
+%left '&&'
 %left '&'
 %left '=' '!=' /* '=' in SQL is comparison ('=='), not assignment */
 %left '>' '>=' '<' '<='
@@ -355,6 +358,7 @@ simple_expr_prefix
 simple_expr
   : literal -> $1
   | identifier -> $1
+  | ARRAY IDENTIFIER -> { type: 'ArrayLiteral', value: $2 }
   | function_call -> $1
   | simple_expr_prefix -> $1
   | '(' expr_list ')' -> { type: 'SimpleExprParentheses', value: $2 }
@@ -370,6 +374,7 @@ simple_expr
 bit_expr
   : simple_expr -> $1
   | bit_expr '|' bit_expr -> { type: 'BitExpression', operator: '|', left: $1, right: $3 }
+  | bit_expr '&&' bit_expr -> { type: 'BitExpression', operator: '&&', left: $1, right: $3 }
   | bit_expr '&' bit_expr -> { type: 'BitExpression', operator: '&', left: $1, right: $3 }
   | bit_expr '<<' bit_expr -> { type: 'BitExpression', operator: '<<', left: $1, right: $3 }
   | bit_expr '>>' bit_expr -> { type: 'BitExpression', operator: '>>', left: $1, right: $3 }
